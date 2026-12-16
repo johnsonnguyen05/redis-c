@@ -1,0 +1,7 @@
+/build/
+/redis-c
+/redis-c-debug
+*.aof
+temp-rewriteaof-*.aof
+__pycache__/
+.DS_Store

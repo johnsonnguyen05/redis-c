@@ -1,0 +1,29 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]   # epoll and kqueue backends
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build
+        run: make -j4
+
+      - name: Test (release)
+        run: make test
+
+      - name: Test (AddressSanitizer + UndefinedBehaviorSanitizer)
+        if: runner.os == 'Linux'
+        run: make test-debug
+
+      - name: Test (UndefinedBehaviorSanitizer)
+        if: runner.os == 'macOS'
+        run: make test-debug SANITIZERS=undefined

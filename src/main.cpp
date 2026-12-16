@@ -1,197 +1,157 @@
-#include <sys/socket.h>
-#include <cstring>
-#include <netinet/in.h>
-#include <netinet/tcp.h>
-#include <iostream>
+#include <sys/resource.h>
 #include <unistd.h>
-#include <streambuf>
-#include <algorithm>
-#include <thread>
-#include <mutex>
-#include "resp.h"
-#include "handler.h"
-#include "aof.h"
 
-static std::mutex aof_mutex;
+#include <cctype>
+#include <cerrno>
+#include <csignal>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
 
-// Wraps a raw socket fd as a std::streambuf
-// so it works with std::istream and std::ostream
-struct SocketBuf : std::streambuf {
-    int fd;
-    static constexpr std::size_t RBUF_SIZE = 16 * 1024;
-    char rbuf[RBUF_SIZE];
+#include "log.h"
+#include "server.h"
 
-    explicit SocketBuf(int fd) : fd(fd) {
-        setg(rbuf, rbuf, rbuf);
-    }
+namespace {
 
-    // Called by istream when it needs more data
-    int underflow() override {
-        ssize_t n = recv(fd, rbuf, sizeof(rbuf), 0);
-        if (n <= 0) return EOF;
-        setg(rbuf, rbuf, rbuf + n);
-        return (unsigned char)rbuf[0];
-    }
+volatile std::sig_atomic_t g_stop = 0;
 
-    // Called by ostream when writing bytes
-    std::streamsize xsputn(const char* s, std::streamsize n) override {
-        std::streamsize total = 0;
-        while (total < n) {
-            ssize_t sent = send(fd, s + total, static_cast<size_t>(n - total), 0);
-            if (sent <= 0) {
-                return total;
-            }
-            total += sent;
-        }
-        return total;
-    }
+void on_signal(int) { g_stop = 1; }
 
-    int overflow(int c) override {
-        if (c == EOF) return EOF;
-        char ch = c;
-        return send(fd, &ch, 1, 0) == 1 ? c : EOF;
-    }
-
-    int sync() override {
-        // For socket-based streambuf, sync doesn't need to do anything
-        // since send() writes directly to the socket
-        return 0;
-    }
-};
-
-// Global AOF instance for all connections
-static Aof* global_aof = nullptr;
-
-void handle_client(int conn_fd) {
-    int nodelay = 1;
-    setsockopt(conn_fd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
-
-    SocketBuf sockbuf(conn_fd);
-    std::istream in(&sockbuf);
-    std::ostream out(&sockbuf);
-
-    Reader reader(in);
-    Writer writer(out);
-
-    while (true) {
-        try {
-            Value value = reader.read();
-
-            if (value.typ != "array") {
-                std::cerr << "Invalid request, expected array" << std::endl;
-                continue;
-            }
-
-            if (value.array.empty()) {
-                std::cerr << "Invalid request, expected array length > 0" << std::endl;
-                continue;
-            }
-
-            // Extract command (uppercase) and args
-            std::string command = value.array[0].bulk;
-            std::transform(command.begin(), command.end(), command.begin(), ::toupper);
-            std::vector<Value> args(
-                std::make_move_iterator(value.array.begin() + 1),
-                std::make_move_iterator(value.array.end())
-            );
-
-            // Only persist write commands
-            if (command == "SET" || command == "HSET") {
-                std::lock_guard<std::mutex> lock(aof_mutex);
-                global_aof->write(value);
-            }
-
-            // Look up and call the handler
-            auto it = Handlers.find(command);
-            if (it == Handlers.end()) {
-                std::cerr << "Invalid command: " << command << std::endl;
-                writer.write(Value{"error", "ERR unknown command", 0, "", {}});
-                continue;
-            }
-
-            Value result = it->second(args);
-            writer.write(result);
-
-        } catch (const std::exception& e) {
-            std::cerr << "Error: " << e.what() << std::endl;
-            break;
-        }
-    }
-
-    close(conn_fd);
+void usage(const char* prog) {
+    std::printf(
+        "Usage: %s [options]\n"
+        "  --port N                    TCP port (default 6379, 0 = pick a free port)\n"
+        "  --bind ADDR                 address to listen on (default 127.0.0.1)\n"
+        "  --dir PATH                  working directory for the AOF\n"
+        "  --appendonly yes|no         enable AOF persistence (default yes)\n"
+        "  --appendfilename NAME       AOF file name (default appendonly.aof)\n"
+        "  --appendfsync always|everysec|no   fsync policy (default everysec)\n"
+        "  --aof-rewrite-min-size SIZE auto-rewrite threshold, e.g. 64mb (default 64mb)\n"
+        "  --maxclients N              max simultaneous clients (default 10000)\n"
+        "  -h, --help                  show this help\n",
+        prog);
 }
 
-int main(int argc, char *argv[]) {
-    std::ios::sync_with_stdio(false);
+bool parse_size(const std::string& s, size_t& out) {
+    char* end = nullptr;
+    unsigned long long v = std::strtoull(s.c_str(), &end, 10);
+    if (end == s.c_str()) return false;
+    std::string unit(end);
+    for (auto& ch : unit) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    if (unit == "k" || unit == "kb") v <<= 10;
+    else if (unit == "m" || unit == "mb") v <<= 20;
+    else if (unit == "g" || unit == "gb") v <<= 30;
+    else if (!unit.empty()) return false;
+    out = static_cast<size_t>(v);
+    return true;
+}
 
-    int server_fd = socket(AF_INET, SOCK_STREAM, 0);
-    if (server_fd < 0) {
-        std::cerr << strerror(errno) << std::endl;
-        return 1;
-    }
-
-    int opt = 1;
-    if (setsockopt(server_fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt)) < 0) {
-        std::cerr << strerror(errno) << std::endl;
-        return 1;
-    }
-
-    if (setsockopt(server_fd, SOL_SOCKET, SO_REUSEPORT, &opt, sizeof(opt)) < 0) {
-        std::cerr << strerror(errno) << std::endl;
-        return 1;
-    }
-
-    sockaddr_in addr{};
-    addr.sin_family = AF_INET;
-    addr.sin_addr.s_addr = INADDR_ANY;
-    addr.sin_port = htons(6379);
-
-    if (bind(server_fd, (sockaddr*)&addr, sizeof(addr)) < 0) {
-        std::cerr << strerror(errno) << std::endl;
-        return 1;
-    }
-
-    if (listen(server_fd, SOMAXCONN) < 0) {
-        std::cerr << strerror(errno) << std::endl;
-        return 1;
-    }
-
-    std::cout << "Listening on port: 6379" << std::endl;
-
-    // Open AOF file and replay any previously saved commands into memory
-    Aof aof("database.aof");
-    global_aof = &aof;  // Set global AOF pointer for all threads
-
-    aof.read([](Value value) {
-        if (value.typ != "array" || value.array.empty()) return;
-
-        std::string command = value.array[0].bulk;
-        std::transform(command.begin(), command.end(), command.begin(), ::toupper);
-        std::vector<Value> args(value.array.begin() + 1, value.array.end());
-
-        auto it = Handlers.find(command);
-        if (it != Handlers.end()) {
-            it->second(args); // replay into memory, no response needed
+bool parse_args(int argc, char** argv, ServerConfig& cfg, std::string& dir) {
+    for (int i = 1; i < argc; i++) {
+        std::string arg = argv[i];
+        if (arg == "-h" || arg == "--help") {
+            usage(argv[0]);
+            std::exit(0);
         }
-    });
-
-    std::cout << "AOF loaded." << std::endl;
-
-    // Accept connections in a loop and spawn a thread for each
-    while (true) {
-        sockaddr_in client_addr{};
-        socklen_t client_len = sizeof(client_addr);
-        int conn_fd = accept(server_fd, (sockaddr*)&client_addr, &client_len);
-        if (conn_fd < 0) {
-            std::cerr << strerror(errno) << std::endl;
-            continue;
+        if (i + 1 >= argc) {
+            std::fprintf(stderr, "missing value for %s\n", arg.c_str());
+            return false;
         }
+        std::string val = argv[++i];
+        if (arg == "--port") {
+            char* end;
+            long p = std::strtol(val.c_str(), &end, 10);
+            if (*end || p < 0 || p > 65535) return false;
+            cfg.port = static_cast<int>(p);
+        } else if (arg == "--bind") {
+            cfg.bind = val;
+        } else if (arg == "--dir") {
+            dir = val;
+        } else if (arg == "--appendonly") {
+            if (val != "yes" && val != "no") return false;
+            cfg.appendonly = val == "yes";
+        } else if (arg == "--appendfilename") {
+            cfg.aof_file = val;
+        } else if (arg == "--appendfsync") {
+            if (val == "always") cfg.fsync = FsyncPolicy::Always;
+            else if (val == "everysec") cfg.fsync = FsyncPolicy::EverySec;
+            else if (val == "no") cfg.fsync = FsyncPolicy::No;
+            else return false;
+        } else if (arg == "--aof-rewrite-min-size") {
+            if (!parse_size(val, cfg.aof_rewrite_min_size)) return false;
+        } else if (arg == "--maxclients") {
+            size_t n;
+            if (!parse_size(val, n) || n == 0) return false;
+            cfg.maxclients = n;
+        } else {
+            std::fprintf(stderr, "unknown option %s\n", arg.c_str());
+            return false;
+        }
+    }
+    return true;
+}
 
-        // Spawn a new thread to handle this client
-        std::thread client_thread(handle_client, conn_fd);
-        client_thread.detach();  // Detach the thread so it runs independently
+// Each client is a file descriptor: raise the soft fd limit so maxclients is
+// reachable, or lower maxclients to what the OS allows.
+void adjust_fd_limit(ServerConfig& cfg) {
+    constexpr rlim_t kReserved = 32;  // listen socket, AOF, event loop, stdio...
+    rlimit rl{};
+    if (getrlimit(RLIMIT_NOFILE, &rl) != 0) return;
+    rlim_t want = static_cast<rlim_t>(cfg.maxclients) + kReserved;
+    if (rl.rlim_cur >= want) return;
+
+    rlim_t target = want;
+    if (rl.rlim_max != RLIM_INFINITY && target > rl.rlim_max) target = rl.rlim_max;
+    while (target > rl.rlim_cur) {
+        rlimit attempt = rl;
+        attempt.rlim_cur = target;
+        if (setrlimit(RLIMIT_NOFILE, &attempt) == 0) {
+            rl.rlim_cur = target;
+            break;
+        }
+        target -= target > 256 ? 256 : 1;  // e.g. macOS caps below rlim_max
+    }
+    if (rl.rlim_cur < want) {
+        size_t allowed = rl.rlim_cur > kReserved ? rl.rlim_cur - kReserved : 1;
+        log_warn("file descriptor limit is %llu; lowering maxclients from %zu to %zu",
+                 static_cast<unsigned long long>(rl.rlim_cur), cfg.maxclients, allowed);
+        cfg.maxclients = allowed;
+    }
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    ServerConfig cfg;
+    std::string dir;
+    if (!parse_args(argc, argv, cfg, dir)) {
+        usage(argv[0]);
+        return 2;
+    }
+    if (!dir.empty() && chdir(dir.c_str()) != 0) {
+        log_error("cannot chdir to %s: %s", dir.c_str(), std::strerror(errno));
+        return 1;
     }
 
-    close(server_fd);
+    // A client that disconnects while we write to it must not kill us.
+    std::signal(SIGPIPE, SIG_IGN);
+    struct sigaction sa {};
+    sa.sa_handler = on_signal;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = 0;  // no SA_RESTART: let kevent/epoll_wait return EINTR promptly
+    sigaction(SIGINT, &sa, nullptr);
+    sigaction(SIGTERM, &sa, nullptr);
+
+    adjust_fd_limit(cfg);
+
+    Server server(cfg);
+    std::string err;
+    if (!server.start(err)) {
+        log_error("%s", err.c_str());
+        return 1;
+    }
+    server.run(g_stop);
+    log_info("Bye");
     return 0;
 }
